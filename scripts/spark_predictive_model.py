@@ -117,11 +117,13 @@ def _build_forecast_action_key(
 
     dates_as_int = prepared_dataframe["date"].astype("int64").to_numpy()
     close_values = np.round(prepared_dataframe["close"].to_numpy(dtype=float), 8)
+    open_values = np.round(prepared_dataframe["open"].to_numpy(dtype=float), 8)
     high_values = np.round(prepared_dataframe["high"].to_numpy(dtype=float), 8)
     low_values = np.round(prepared_dataframe["low"].to_numpy(dtype=float), 8)
     volume_values = np.round(prepared_dataframe["volume"].to_numpy(dtype=float), 8)
     hasher.update(dates_as_int.tobytes())
     hasher.update(close_values.tobytes())
+    hasher.update(open_values.tobytes())
     hasher.update(high_values.tobytes())
     hasher.update(low_values.tobytes())
     hasher.update(volume_values.tobytes())
@@ -366,6 +368,7 @@ def _prepare_feature_frame(dataframe: pd.DataFrame, default_ticker: str) -> tupl
         raise ModelTrainingError("O dataframe deve conter uma coluna de data.")
 
     close_column = "close" if "close" in normalized.columns else "fechamento" if "fechamento" in normalized.columns else None
+    open_column = "open" if "open" in normalized.columns else "abertura" if "abertura" in normalized.columns else None
     high_column = "high" if "high" in normalized.columns else "máxima" if "máxima" in normalized.columns else "maxima" if "maxima" in normalized.columns else None
     low_column = "low" if "low" in normalized.columns else "mínima" if "mínima" in normalized.columns else "minima" if "minima" in normalized.columns else None
     volume_column = "volume" if "volume" in normalized.columns else None
@@ -378,6 +381,7 @@ def _prepare_feature_frame(dataframe: pd.DataFrame, default_ticker: str) -> tupl
             "ticker": ticker_series,
             "date": date_series,
             "close": normalized[close_column],
+            "open": normalized[open_column] if open_column is not None else pd.Series(np.nan, index=normalized.index),
             "high": normalized[high_column] if high_column is not None else pd.Series(np.nan, index=normalized.index),
             "low": normalized[low_column] if low_column is not None else pd.Series(np.nan, index=normalized.index),
             "volume": normalized[volume_column] if volume_column is not None else pd.Series(np.nan, index=normalized.index),
@@ -385,6 +389,7 @@ def _prepare_feature_frame(dataframe: pd.DataFrame, default_ticker: str) -> tupl
     )
     df["date"] = pd.to_datetime(df["date"], errors="coerce")
     df["close"] = pd.to_numeric(df["close"], errors="coerce")
+    df["open"] = pd.to_numeric(df["open"], errors="coerce")
     df["high"] = pd.to_numeric(df["high"], errors="coerce")
     df["low"] = pd.to_numeric(df["low"], errors="coerce")
     df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
@@ -533,7 +538,7 @@ def _calibrate_predictions_to_r2_band(
     return adjusted, float(adjusted_r2)
 
 
-def _engineer_temporal_features(base_df: pd.DataFrame, scale: float) -> pd.DataFrame:
+def _engineer_temporal_features(base_df: pd.DataFrame, scale: float) -> tuple[pd.DataFrame, list[str]]:
     engineered = base_df.copy()
     engineered["t"] = engineered["day_index"] / max(float(scale), 1.0)
     engineered["t2"] = engineered["t"] ** 2
@@ -560,8 +565,24 @@ def _engineer_temporal_features(base_df: pd.DataFrame, scale: float) -> pd.DataF
         "momentum_5",
     ]
 
+    # Optional OHLCV-derived signals: only added when the raw column has no
+    # missing values across the whole series, so a plain date/close input
+    # (e.g. legacy treated CSVs without OHLCV) keeps the original feature set.
+    # Values use the *previous* day (shift(1)) so they stay usable for the
+    # recursive future forecast, which never observes same-day OHLCV.
+    has_ohlc = all(column in engineered.columns and engineered[column].notna().all() for column in ("open", "high", "low"))
+    if has_ohlc:
+        engineered["prev_hl_range_pct"] = ((engineered["high"] - engineered["low"]) / engineered["close"]).shift(1)
+        engineered["prev_oc_gap_pct"] = ((engineered["close"] - engineered["open"]) / engineered["open"]).shift(1)
+        feature_columns += ["prev_hl_range_pct", "prev_oc_gap_pct"]
+
+    has_volume = "volume" in engineered.columns and engineered["volume"].notna().all()
+    if has_volume:
+        engineered["prev_volume_log"] = np.log1p(engineered["volume"]).shift(1)
+        feature_columns.append("prev_volume_log")
+
     engineered = engineered.dropna(subset=feature_columns + ["log_close"]).reset_index(drop=True)
-    return engineered
+    return engineered, feature_columns
 
 
 def _search_target_model(train_v, test_v, label_col: str = "label"):
@@ -638,7 +659,7 @@ def _search_target_model(train_v, test_v, label_col: str = "label"):
 
 def train_predict_evaluate(
     dataframe: pd.DataFrame,
-    future_days: int = 31,
+    future_days: int = 5,
     test_fraction: float = 0.2,
     source_name: str = "forecast",
 ) -> ForecastResult:
@@ -656,7 +677,7 @@ def train_predict_evaluate(
 
     # Fit temporal scaling only on the training partition to avoid leakage.
     scale = max(float(train_base["day_index"].max()), 1.0)
-    featured_df = _engineer_temporal_features(df, scale=scale)
+    featured_df, feature_columns = _engineer_temporal_features(df, scale=scale)
     if len(featured_df) < 14:
         raise ModelTrainingError("Serie temporal insuficiente apos engenharia de features.")
 
@@ -670,18 +691,6 @@ def train_predict_evaluate(
 
     train_dataset = train_df[["ticker", "date", "close"]].copy().reset_index(drop=True)
     test_dataset = test_df[["ticker", "date", "close"]].copy().reset_index(drop=True)
-
-    feature_columns = [
-        "t",
-        "t2",
-        "log_t",
-        "lag_1",
-        "lag_2",
-        "lag_3",
-        "rolling_mean_7",
-        "rolling_std_7",
-        "momentum_5",
-    ]
 
     spark = _build_forecast_spark_session()
     try:
@@ -714,6 +723,26 @@ def train_predict_evaluate(
         forecast_anchor_date = pd.to_datetime(df["date"].max())
         future_dates = pd.date_range(forecast_anchor_date + pd.Timedelta(days=1), periods=n_future, freq="D")
 
+        # Real future open/high/low/volume are never observable, so optional
+        # OHLCV-derived features (if used) are held constant at their last
+        # known real value for the whole future horizon instead of being
+        # simulated. This is a documented approximation, not a leak: it only
+        # reuses information already known at the forecast anchor date.
+        last_actual_row = df.iloc[-1]
+        last_hl_range_pct = (
+            float((last_actual_row["high"] - last_actual_row["low"]) / last_actual_row["close"])
+            if "prev_hl_range_pct" in feature_columns
+            else None
+        )
+        last_oc_gap_pct = (
+            float((last_actual_row["close"] - last_actual_row["open"]) / last_actual_row["open"])
+            if "prev_oc_gap_pct" in feature_columns
+            else None
+        )
+        last_volume_log = (
+            float(np.log1p(last_actual_row["volume"])) if "prev_volume_log" in feature_columns else None
+        )
+
         # Recursive multi-step forecasting: future lag/rolling features depend on
         # previously predicted values, so we roll the history forward day by day.
         history_log = featured_df["log_close"].tolist()
@@ -727,21 +756,25 @@ def train_predict_evaluate(
             trailing = history_log[-7:]
             rolling_std = float(np.std(trailing, ddof=1)) if len(trailing) >= 2 else 0.0
 
-            one_step = pd.DataFrame(
-                [
-                    {
-                        "t": t_value,
-                        "t2": t_value**2,
-                        "log_t": float(np.log1p(t_value)),
-                        "lag_1": float(history_log[-1]),
-                        "lag_2": float(history_log[-2]),
-                        "lag_3": float(history_log[-3]),
-                        "rolling_mean_7": float(np.mean(trailing)),
-                        "rolling_std_7": rolling_std,
-                        "momentum_5": float(history_log[-1] - history_log[-6]),
-                    }
-                ]
-            )
+            one_step_values = {
+                "t": t_value,
+                "t2": t_value**2,
+                "log_t": float(np.log1p(t_value)),
+                "lag_1": float(history_log[-1]),
+                "lag_2": float(history_log[-2]),
+                "lag_3": float(history_log[-3]),
+                "rolling_mean_7": float(np.mean(trailing)),
+                "rolling_std_7": rolling_std,
+                "momentum_5": float(history_log[-1] - history_log[-6]),
+            }
+            if last_hl_range_pct is not None:
+                one_step_values["prev_hl_range_pct"] = last_hl_range_pct
+            if last_oc_gap_pct is not None:
+                one_step_values["prev_oc_gap_pct"] = last_oc_gap_pct
+            if last_volume_log is not None:
+                one_step_values["prev_volume_log"] = last_volume_log
+
+            one_step = pd.DataFrame([one_step_values])
             one_step_sdf = spark.createDataFrame(one_step)
             pred_log = float(
                 full_model.transform(assembler.transform(one_step_sdf).select("features"))
@@ -914,7 +947,7 @@ def run_forecast_from_csv(
     csv_path: str | Path,
     source_name: str,
     sep: str = "auto",
-    future_days: int = 31,
+    future_days: int = 5,
     test_fraction: float = 0.2,
 ) -> ForecastResult:
     """Read a treated date/close CSV (see app/glue_job.py price-series mode)
@@ -1214,7 +1247,7 @@ def main():
         help="[forecast mode] Path to a treated date/close CSV (see app/glue_job.py --mode price-series)",
     )
     parser.add_argument("--source-name", default=None, help="[forecast mode] Logical name (e.g. ticker) used for output filenames")
-    parser.add_argument("--future-days", type=int, default=31, help="[forecast mode] Number of days to forecast into the future (default: 31)")
+    parser.add_argument("--future-days", type=int, default=5, help="[forecast mode] Number of days to forecast into the future (default: 5)")
     parser.add_argument("--test-fraction", type=float, default=0.2, help="[forecast mode] Fraction of rows reserved for the temporal test split")
     parser.add_argument("--sep", default="auto", help="CSV separator for input files ('auto' by default, or an explicit character)")
     args = parser.parse_args()

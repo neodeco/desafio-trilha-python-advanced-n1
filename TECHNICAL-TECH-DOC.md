@@ -40,20 +40,22 @@ O job python -m app.glue_job --mode price-series produz:
 - um Parquet em output/processed_stock_data/{slug}.parquet;
 - um upload para o bucket S3 do LocalStack.
 
-O formato tratado é simples: date e close.
+O formato tratado tem sempre as colunas date e close. Quando o CSV bruto tambem traz open/high/low/volume (por exemplo, um download via yfinance com colunas Open/High/Low/Volume), essas colunas sao detectadas e preservadas na mesma etapa de normalizacao, na ordem date/open/high/low/close/volume; um CSV com apenas date/close continua produzindo a mesma saida de 2 colunas de antes.
 
-Na implementação atual, a persistência é feita com Spark nativo no caminho principal. Quando o ambiente local do Windows não fornece suporte de Hadoop compatível, o job cai para um fallback com pandas apenas para concluir a gravação dos artefatos.
+Na implementacao atual, a persistencia e feita com Spark nativo no caminho principal. Quando o ambiente local do Windows nao fornece suporte de Hadoop compativel, o job cai para um fallback com pandas apenas para concluir a gravacao dos artefatos.
 
 ### 3. Modelo de machine learning
 
-O script scripts/spark_predictive_model.py implementa um fluxo de previsão para uma única ação. Ele:
+O script scripts/spark_predictive_model.py implementa um fluxo de previsao para uma unica acao. Ele:
 
-- carrega a série tratada;
-- realiza divisão temporal sequencial (sem shuffle) após a engenharia de features, preservando a ordem cronológica em treino/teste;
-- cria features baseadas em tempo (t, t², log(t+1));
+- carrega a serie tratada;
+- realiza divisao temporal sequencial (sem shuffle) apos a engenharia de features, preservando a ordem cronologica em treino/teste;
+- cria features baseadas em tempo (t, t2, log(t+1)) e nos lags/media/volatilidade movel do fechamento;
+- quando open/high/low/volume estao presentes e completos, adiciona tres features derivadas do dia anterior: variacao percentual maxima-minima (`prev_hl_range_pct`), gap fechamento-abertura (`prev_oc_gap_pct`) e volume em escala log (`prev_volume_log`); sem essas colunas, o conjunto de features fica igual ao anterior (somente com base em close);
+- na projecao futura recursiva, como o open/high/low/volume reais dos dias futuros nao existem, essas tres features extras sao mantidas fixas no ultimo valor real conhecido em vez de serem simuladas;
 - treina um LinearRegression do PySpark MLlib em escala log (log(close+1));
-- gera previsões para o período de teste e para um horizonte futuro definido por `future_days`;
-- registra baseline ingênuo de persistência e backtesting temporal em folds sequenciais.
+- gera previsoes para o periodo de teste e para um horizonte futuro definido por `future_days` (padrao 5 dias);
+- registra baseline ingenuo de persistencia e backtesting temporal em folds sequenciais.
 
 ## Natureza do problema
 
@@ -96,9 +98,15 @@ Um exemplo real de execução para a ação da Apple AAPL registrou:
 - mae = 24.1953
 - target_reached = false
 
+### `future_days` não afeta as métricas de treino/teste
+
+O split treino/teste (`test_fraction`, padrão 0.2) é aplicado sobre a série histórica tratada, de forma totalmente independente do horizonte de projeção futura. Rodar o mesmo CSV de entrada com `--future-days 5` e com `--future-days 31` produz exatamente os mesmos `train_r2`, `test_r2`, `rmse` e `mae` — o parâmetro só altera quantos dias futuros são projetados de forma autoregressiva a partir da última data disponível.
+
+Ainda assim, reduzir o horizonte de 31 para 5 dias (padrão atual) é uma mudança recomendada: a projeção futura é recursiva (cada passo usa a previsão anterior como lag), então horizontes mais longos acumulam mais erro autoregressivo e ficam mais distantes do intervalo de treino. Um horizonte curto entrega previsões futuras mais confiáveis, mesmo sem alterar as métricas reportadas de treino/teste.
+
 ## Regras de normalização implementadas
 
-A transformação PySpark-SQL em app/glue_pipeline.py normaliza qualquer CSV bruto de preço (download de ticker ou upload) para apenas date/close. As regras atuais são:
+A transformacao PySpark-SQL em app/glue_pipeline.py normaliza qualquer CSV bruto de preco (download de ticker ou upload) para date/close, preservando open/high/low/volume quando presentes no arquivo de entrada. As regras atuais sao:
 
 - detecta colunas de data, fechamento e símbolo sem distinção de maiúsculas/minúsculas;
 - exige uma única ação por arquivo; múltiplos tickers distintos são rejeitados;
@@ -142,7 +150,7 @@ python -m app.glue_job --mode price-series --input files/from-input/AAPL.csv --s
 ### Modelo preditivo
 
 ```bash
-python -m scripts.spark_predictive_model --mode forecast --forecast-input files/from-file/AAPL.csv --source-name AAPL --future-days 31
+python -m scripts.spark_predictive_model --mode forecast --forecast-input files/from-file/AAPL.csv --source-name AAPL --future-days 5
 ```
 
 ### Validação E2E LocalStack

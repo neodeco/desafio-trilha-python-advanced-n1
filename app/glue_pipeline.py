@@ -9,6 +9,10 @@ from pyspark.sql.types import DoubleType, LongType, StringType, StructField, Str
 DEFAULT_DATE_COLUMNS = ("Date", "date", "trade_date", "trade_date_fmt", "Data")
 DEFAULT_CLOSE_COLUMNS = ("Close", "close", "Adj Close", "adj_close", "Fechamento")
 DEFAULT_SYMBOL_COLUMNS = ("symbol", "Symbol", "ticker", "Ticker", "Ativo", "ativo", "codigo", "Codigo")
+DEFAULT_OPEN_COLUMNS = ("Open", "open", "Abertura", "abertura")
+DEFAULT_HIGH_COLUMNS = ("High", "high", "Maxima", "Máxima", "maxima", "máxima")
+DEFAULT_LOW_COLUMNS = ("Low", "low", "Minima", "Mínima", "minima", "mínima")
+DEFAULT_VOLUME_COLUMNS = ("Volume", "volume")
 
 
 def build_spark_session(app_name: str = "local-glue-pipeline") -> SparkSession:
@@ -74,12 +78,16 @@ def transform_price_series(
     date_columns: tuple[str, ...] = DEFAULT_DATE_COLUMNS,
     close_columns: tuple[str, ...] = DEFAULT_CLOSE_COLUMNS,
     symbol_columns: tuple[str, ...] = DEFAULT_SYMBOL_COLUMNS,
+    open_columns: tuple[str, ...] = DEFAULT_OPEN_COLUMNS,
+    high_columns: tuple[str, ...] = DEFAULT_HIGH_COLUMNS,
+    low_columns: tuple[str, ...] = DEFAULT_LOW_COLUMNS,
+    volume_columns: tuple[str, ...] = DEFAULT_VOLUME_COLUMNS,
     max_period_days: int = 365,
     seventh_ticker_position: int = 7,
     min_recommended_rows: int = 30,
 ) -> tuple[DataFrame, list[str]]:
     """Normalize an arbitrary price CSV (ticker download or user upload) into a
-    clean ``date``/``close`` Spark DataFrame, entirely with ``pyspark.sql``.
+    clean Spark DataFrame, entirely with ``pyspark.sql``.
 
     This mirrors the business rules that used to live in
     ``scripts/data_processing.py`` (pandas-based): auto-detects the date/close
@@ -88,8 +96,15 @@ def transform_price_series(
     dd/MM/yyyy dates plus comma-decimal prices, removes null/duplicate rows and
     limits the series to the last ``max_period_days`` days.
 
-    Returns the cleaned DataFrame (columns ``date`` as ``yyyy-MM-dd`` string and
-    ``close`` as double) together with a list of human-readable warnings.
+    ``open``/``high``/``low``/``volume`` are auto-detected and preserved the
+    same way as ``close`` when present in the input (e.g. a yfinance-style
+    OHLCV CSV), so the forecast model in
+    ``scripts/spark_predictive_model.py`` can use them as extra features. When
+    absent, the output keeps the original ``date``/``close`` only shape.
+
+    Returns the cleaned DataFrame (``date`` as ``yyyy-MM-dd`` string, ``close``
+    and any detected OHLCV columns as double) together with a list of
+    human-readable warnings.
     """
     warnings: list[str] = []
     columns_lookup = {column.strip().lower(): column for column in raw_df.columns}
@@ -106,6 +121,10 @@ def transform_price_series(
     date_column = _find_column(date_columns, "Date", required=True)
     close_column = _find_column(close_columns, "Close", required=True)
     symbol_column = _find_column(symbol_columns, "symbol", required=False)
+    open_column = _find_column(open_columns, "Open", required=False)
+    high_column = _find_column(high_columns, "High", required=False)
+    low_column = _find_column(low_columns, "Low", required=False)
+    volume_column = _find_column(volume_columns, "Volume", required=False)
 
     df = raw_df
 
@@ -141,31 +160,51 @@ def transform_price_series(
         .when(raw_date_text.rlike(r"^\d{4}/\d{2}/\d{2}$"), F.to_date(raw_date_text, "yyyy/MM/dd"))
     )
 
-    raw_close_text = F.trim(F.col(close_column).cast(StringType()))
-    has_comma_decimal = raw_close_text.contains(",")
-    cleaned_close_text = F.when(
-        has_comma_decimal,
-        F.regexp_replace(F.regexp_replace(raw_close_text, r"\.", ""), ",", "."),
-    ).otherwise(raw_close_text)
-    parsed_close = F.when(
-        cleaned_close_text.rlike(r"^[+-]?\d+(\.\d+)?$"),
-        cleaned_close_text.cast(DoubleType()),
-    ).otherwise(F.lit(None).cast(DoubleType()))
+    def _parse_numeric_text(raw_text: "F.Column") -> "F.Column":
+        # Same comma-decimal/validation logic reused for close/open/high/low/volume
+        # so every numeric column is normalized consistently.
+        has_comma = raw_text.contains(",")
+        cleaned_text = F.when(
+            has_comma,
+            F.regexp_replace(F.regexp_replace(raw_text, r"\.", ""), ",", "."),
+        ).otherwise(raw_text)
+        return F.when(
+            cleaned_text.rlike(r"^[+-]?\d+(\.\d+)?$"),
+            cleaned_text.cast(DoubleType()),
+        ).otherwise(F.lit(None).cast(DoubleType()))
 
-    normalized = (
-        df.withColumn("date", parsed_date)
-        .withColumn("close", parsed_close)
-        .select("date", "close")
-        .dropna(subset=["date", "close"])
-    )
+    parsed_close = _parse_numeric_text(F.trim(F.col(close_column).cast(StringType())))
+
+    # Optional OHLCV columns are preserved (not required) so a plain date/close
+    # upload keeps working exactly as before; they let the forecast model use
+    # extra features (see scripts/spark_predictive_model.py) when available.
+    optional_value_columns: list[str] = []
+    select_exprs = [parsed_date.alias("date")]
+    if open_column is not None:
+        select_exprs.append(_parse_numeric_text(F.trim(F.col(open_column).cast(StringType()))).alias("open"))
+        optional_value_columns.append("open")
+    if high_column is not None:
+        select_exprs.append(_parse_numeric_text(F.trim(F.col(high_column).cast(StringType()))).alias("high"))
+        optional_value_columns.append("high")
+    if low_column is not None:
+        select_exprs.append(_parse_numeric_text(F.trim(F.col(low_column).cast(StringType()))).alias("low"))
+        optional_value_columns.append("low")
+    select_exprs.append(parsed_close.alias("close"))
+    if volume_column is not None:
+        select_exprs.append(_parse_numeric_text(F.trim(F.col(volume_column).cast(StringType()))).alias("volume"))
+        optional_value_columns.append("volume")
+
+    value_columns = ["close"] + optional_value_columns
+
+    normalized = df.select(*select_exprs).dropna(subset=["date", "close"])
 
     # Deduplicate by date, keeping the row that appeared last in the original
     # input order (matches pandas' `drop_duplicates(keep="last")` semantics).
     deduped = (
         normalized.withColumn("_row_id", F.monotonically_increasing_id())
         .groupBy("date")
-        .agg(F.max(F.struct("_row_id", "close")).alias("_last"))
-        .select("date", F.col("_last.close").alias("close"))
+        .agg(F.max(F.struct("_row_id", *value_columns)).alias("_last"))
+        .select("date", *[F.col(f"_last.{name}").alias(name) for name in value_columns])
     )
 
     total_rows = deduped.count()
@@ -188,6 +227,21 @@ def transform_price_series(
             )
 
     result = deduped.orderBy("date").withColumn("date", F.date_format(F.col("date"), "yyyy-MM-dd"))
+
+    # Conventional OHLCV column order for readability; only columns actually
+    # detected in the input are present (date/close-only inputs stay 2-column).
+    ordered_columns = ["date"]
+    if "open" in optional_value_columns:
+        ordered_columns.append("open")
+    if "high" in optional_value_columns:
+        ordered_columns.append("high")
+    if "low" in optional_value_columns:
+        ordered_columns.append("low")
+    ordered_columns.append("close")
+    if "volume" in optional_value_columns:
+        ordered_columns.append("volume")
+
+    result = result.select(*ordered_columns)
     return result, warnings
 
 
