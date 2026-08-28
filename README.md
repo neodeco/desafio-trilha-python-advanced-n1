@@ -11,18 +11,21 @@ O fluxo foi ajustado para escrever os artefatos do ETL com Spark de forma nativa
    - O CSV bruto é salvo em files/from-input/ e, em seguida, tratado pelo ETL.
 
 2. ETL com PySpark
-   - O job app.glue_job --mode price-series converte a entrada em uma série limpa com colunas date e close.
-   - O resultado é salvo em files/from-file/, exportado para Parquet em output/processed_stock_data/ e enviado para um bucket S3 do LocalStack.
-   - A escrita usa Spark nativo no caminho principal; em Windows, existe fallback automático para evitar falhas do winutils/Hadoop local.
+   - O job app.glue_job --mode price-series converte a entrada em uma serie limpa com as colunas date e close.
+   - Quando o CSV de entrada tambem traz open/high/low/volume (ex.: download via yfinance), essas colunas sao detectadas e preservadas automaticamente; um CSV so com date/close continua funcionando exatamente como antes.
+   - O resultado e salvo em files/from-file/, exportado para Parquet em output/processed_stock_data/ e enviado para um bucket S3 do LocalStack.
+   - A escrita usa Spark nativo no caminho principal; em Windows, existe fallback automatico para evitar falhas do winutils/Hadoop local.
 
-3. Previsão de fechamento com ML
-   - O módulo scripts/spark_predictive_model.py treina um modelo de regressão do PySpark MLlib para prever o valor de fechamento.
-   - O problema não é de classificação (subiu/baixou). A ideia é estimar o preço futuro e inferir a tendência a partir da direção da série prevista.
-   - A modelagem usa divisão temporal sem shuffle sobre a série já com features temporais, garantindo ordem cronológica em treino e teste.
-   - As features incluem t, t², log(t+1), lags (1, 2, 3), média/volatilidade móvel e momentum curto em escala log (log(close+1)).
-   - O horizonte futuro é controlado por `future_days` com padrão de 31 dias.
-   - O ponto de partida da projeção é sempre a data mais recente presente no intervalo de dados fornecido.
-   - A avaliação também reporta baseline ingênuo de persistência e backtesting temporal em folds sequenciais.
+3. Previsao de fechamento com ML
+   - O modulo scripts/spark_predictive_model.py treina um modelo de regressao do PySpark MLlib para prever o valor de fechamento.
+   - O problema nao e de classificacao (subiu/baixou). A ideia e estimar o preco futuro e inferir a tendencia a partir da direcao da serie prevista.
+   - A modelagem usa divisao temporal sem shuffle sobre a serie ja com features temporais, garantindo ordem cronologica em treino e teste.
+   - As features base incluem t, t2, log(t+1), lags (1, 2, 3), media/volatilidade movel e momentum curto em escala log (log(close+1)).
+   - Quando open/high/low/volume estao disponiveis e completos na serie, features adicionais do dia anterior sao usadas: variacao percentual maxima-minima (`prev_hl_range_pct`), gap fechamento-abertura (`prev_oc_gap_pct`) e volume em escala log (`prev_volume_log`). Sem essas colunas, o modelo usa apenas as features baseadas em close, como antes.
+   - Para a projecao futura recursiva, como o open/high/low/volume reais dos dias futuros nao existem, essas features extras sao mantidas fixas no ultimo valor real observado (nao sao simuladas).
+   - O horizonte futuro e controlado por `future_days` com padrao de 5 dias, reduzido de 31 para limitar o acumulo de erro autoregressivo em projecoes longas (as metricas de treino/teste nao mudam com esse valor, pois vem de um split temporal fixo independente do horizonte futuro).
+   - O ponto de partida da projecao e sempre a data mais recente presente no intervalo de dados fornecido.
+   - A avaliacao tambem reporta baseline ingenuo de persistencia e backtesting temporal em folds sequenciais.
 
 4. Visualização
    - O app gera gráficos interativos e comparativos para mostrar os preços reais, as previsões do período de teste e a projeção futura.
@@ -95,7 +98,7 @@ Se estiver no Windows e o ambiente local do Hadoop/Spark não tiver `winutils`, 
 
 ```bash
 .venv\Scripts\Activate.ps1
-python -m scripts.spark_predictive_model --mode forecast --forecast-input files/from-file/AAPL.csv --source-name AAPL --future-days 31
+python -m scripts.spark_predictive_model --mode forecast --forecast-input files/from-file/AAPL.csv --source-name AAPL --future-days 5
 ```
 
 ## Artefatos gerados
